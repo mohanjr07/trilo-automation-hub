@@ -443,8 +443,11 @@ function TeamFlow({
         )}
       </div>
 
-      {/* Tablet/desktop: flow chart */}
-      <div className="hidden md:flex flex-col items-center overflow-x-auto">
+      {/* Tablet/desktop: flow chart. The scroll box is plain (not centred) and the chart inside is
+          "as wide as it needs, at least the box" — so a wide team scrolls fully left and right
+          instead of the first cards being cut off. */}
+      <div className="hidden md:block overflow-x-auto pb-2">
+      <div className="w-max min-w-full flex flex-col items-center pt-3 px-2">
         {/* Manager card */}
         <PersonNode person={manager} isManager />
 
@@ -483,6 +486,7 @@ function TeamFlow({
             No team members yet{isAdmin ? ". Click Add member to get started." : "."}
           </p>
         )}
+      </div>
       </div>
     </div>
   );
