@@ -103,7 +103,16 @@ export default function TeamMembersPage() {
     const byId = new Map(people.map(p => [p.id, p]));
     return DEPTS.map((dept) => {
       const groups = new Map<string, Person[]>();
-      for (const p of active) if (p.team === dept && p.manager_id && byId.has(p.manager_id)) groups.set(p.manager_id, [...(groups.get(p.manager_id) ?? []), p]);
+      // the team the admin chose; if that isn't saved (team column missing), fall back to the person's department,
+      // and anyone else reporting to someone goes under their head's / their own department
+      const teamOf = (p: Person) => {
+        if (p.team && (DEPTS as readonly string[]).includes(p.team)) return p.team;
+        const own = deptOf(p);
+        if (own !== OTHER) return own;
+        const head = p.manager_id ? byId.get(p.manager_id) : undefined;
+        return head && deptOf(head) !== OTHER ? deptOf(head) : DEPTS[0];
+      };
+      for (const p of active) if (p.manager_id && byId.has(p.manager_id) && teamOf(p) === dept) groups.set(p.manager_id, [...(groups.get(p.manager_id) ?? []), p]);
       const teams = [...groups.entries()].map(([id, members]) => ({ manager: byId.get(id)!, members }))
         .sort((a, b) => b.members.length - a.members.length || a.manager.full_name.localeCompare(b.manager.full_name));
       return { dept, teams, count: teams.reduce((n, t) => n + t.members.length, 0) };
