@@ -21,6 +21,7 @@ type Person = {
   position: string | null;
   department: string | null;
   manager_id: string | null;
+  team?: string | null;          // Accounts / Design / Sales / Projects — set when an admin adds the person to a team
   is_active: boolean;
 };
 
@@ -62,12 +63,11 @@ export default function TeamMembersPage() {
   const { data: people = [], isLoading } = useQuery({
     queryKey: ["team-people"],
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("profiles")
-        .select("id, full_name, email, avatar_url, role, position, department, manager_id, is_active")
-        .order("full_name");
-      if (error) throw error;
-      return (data ?? []) as Person[];
+      const cols = "id, full_name, email, avatar_url, role, position, department, manager_id, is_active";
+      let res = await (supabase as any).from("profiles").select(cols + ", team").order("full_name");
+      if (res.error && /team/i.test(res.error.message ?? "")) res = await (supabase as any).from("profiles").select(cols).order("full_name");   // before MAPL_teams_manual.sql
+      if (res.error) throw res.error;
+      return (res.data ?? []) as Person[];
     },
   });
 
@@ -84,27 +84,35 @@ export default function TeamMembersPage() {
   }, [managers, people]);
 
   // Anyone (active) who doesn't report to anyone yet — candidates to be added to a team.
-  // Managers and admins can report to someone too; only the top (super admin) never needs to.
+  // Managers, admins and super admins can report to someone too.
   const unassigned = useMemo(
-    () => people.filter(p => p.is_active && p.role !== "super_admin" && !p.manager_id),
+    () => people.filter(p => p.is_active && !p.manager_id),
     [people]
   );
-  // Admin view: one section per department; inside it, the department's people grouped
-  // under the person they report to (that reporting authority can be from any department).
+  /** Everyone above this person (their manager, that manager's manager …) — they can't be put under them. */
+  const chainAbove = (id: string | null) => {
+    const out = new Set<string>();
+    let cur = id ? people.find(p => p.id === id)?.manager_id ?? null : null;
+    while (cur && !out.has(cur)) { out.add(cur); cur = people.find(p => p.id === cur)?.manager_id ?? null; }
+    return out;
+  };
+  // Admin view: one section per team (Accounts / Design / Sales / Projects). Teams exist only
+  // when an admin creates them: a reporting authority + the members the admin adds.
   const sections = useMemo(() => {
     const active = people.filter(p => p.is_active);
     const byId = new Map(people.map(p => [p.id, p]));
-    return [...DEPTS, OTHER].map((dept) => {
-      const inDept = active.filter(p => deptOf(p) === dept);
+    return DEPTS.map((dept) => {
       const groups = new Map<string, Person[]>();
-      for (const p of inDept) if (p.manager_id && byId.has(p.manager_id)) groups.set(p.manager_id, [...(groups.get(p.manager_id) ?? []), p]);
-      // leaders of this department with nobody under them yet still get a (empty) team box
-      for (const p of inDept) if (canLead(p) && !groups.has(p.id) && !active.some(x => x.manager_id === p.id)) groups.set(p.id, []);
+      for (const p of active) if (p.team === dept && p.manager_id && byId.has(p.manager_id)) groups.set(p.manager_id, [...(groups.get(p.manager_id) ?? []), p]);
       const teams = [...groups.entries()].map(([id, members]) => ({ manager: byId.get(id)!, members }))
         .sort((a, b) => b.members.length - a.members.length || a.manager.full_name.localeCompare(b.manager.full_name));
-      const loose = inDept.filter(p => !p.manager_id && p.role !== "super_admin" && !canLead(p));
-      return { dept, teams, loose, count: inDept.length };
-    }).filter(s => s.dept !== OTHER || s.count > 0);
+      return { dept, teams, count: teams.reduce((n, t) => n + t.members.length, 0) };
+    });
+  }, [people]);
+  // people not in any team yet (team heads who aren't members of another team aren't listed)
+  const notInTeam = useMemo(() => {
+    const heads = new Set(people.filter(p => p.manager_id).map(p => p.manager_id));
+    return people.filter(p => p.is_active && !p.manager_id && !heads.has(p.id));
   }, [people]);
   const [newTeamDept, setNewTeamDept] = useState<string | null>(null);   // choosing a reporting authority for a new team
   const [pickerDept, setPickerDept] = useState<string | null>(null);
@@ -122,11 +130,9 @@ export default function TeamMembersPage() {
   );
 
   const assignMutation = useMutation({
-    mutationFn: async ({ memberId, managerId }: { memberId: string; managerId: string | null }) => {
-      const { error } = await supabase
-        .from("profiles")
-        .update({ manager_id: managerId })
-        .eq("id", memberId);
+    mutationFn: async ({ memberId, managerId, team }: { memberId: string; managerId: string | null; team?: string | null }) => {
+      let { error } = await (supabase as any).from("profiles").update({ manager_id: managerId, team: managerId ? team ?? null : null }).eq("id", memberId);
+      if (error && /team/i.test(error.message ?? "")) ({ error } = await (supabase as any).from("profiles").update({ manager_id: managerId }).eq("id", memberId));
       if (error) throw error;
     },
     onSuccess: () => {
@@ -142,10 +148,10 @@ export default function TeamMembersPage() {
   const filteredPickerOptions = useMemo(() => {
     const q = pickerSearch.toLowerCase();
     return unassigned
-      .filter(p => p.id !== pickerForManagerId)
+      .filter(p => p.id !== pickerForManagerId && !chainAbove(pickerForManagerId).has(p.id))   // no loops
       .filter(p => !q || p.full_name.toLowerCase().includes(q) || p.email.toLowerCase().includes(q))
       .sort((a, b) => Number(deptOf(b) === pickerDept) - Number(deptOf(a) === pickerDept) || a.full_name.localeCompare(b.full_name));
-  }, [unassigned, pickerSearch, pickerForManagerId, pickerDept]);
+  }, [unassigned, pickerSearch, pickerForManagerId, pickerDept, people]);
 
   return (
     <div className="md:p-6 space-y-6">
@@ -157,7 +163,7 @@ export default function TeamMembersPage() {
           </h2>
           <p className="text-sm text-ink-muted mt-0.5">
             {isAdmin
-              ? "Teams by department — each reporting authority (manager or admin) and the people who report to them."
+              ? "Create each team (Accounts, Design, Sales, Projects): choose who it reports to, then add its members."
               : isManager
                 ? "Your team — the people who report to you."
                 : "Your manager and teammates."}
@@ -176,18 +182,18 @@ export default function TeamMembersPage() {
         </div>
       ) : isAdmin ? (
         <div className="space-y-8">
-          {sections.map(({ dept, teams, loose, count }) => (
+          {sections.map(({ dept, teams, count }) => (
             <section key={dept} className="space-y-4">
               <div className="flex items-center gap-2 flex-wrap">
                 <h3 className="text-lg font-bold text-ink-primary">{dept}</h3>
-                <span className="text-xs text-ink-muted">{count} {count === 1 ? "person" : "people"}</span>
+                <span className="text-xs text-ink-muted">{teams.length} team{teams.length === 1 ? "" : "s"} · {count} member{count === 1 ? "" : "s"}</span>
                 <Button size="sm" variant="outline" className="ml-auto gap-1" onClick={() => setNewTeamDept(dept)}>
                   <Plus className="h-3.5 w-3.5" /> New team
                 </Button>
               </div>
               {teams.length === 0 ? (
                 <p className="rounded-xl border border-dashed border-border px-4 py-6 text-center text-sm text-ink-muted">
-                  No team yet — click New team and choose who they report to.
+                  No {dept} team yet — click New team, choose who the team reports to, then add the members.
                 </p>
               ) : teams.map(({ manager, members }) => (
                 <TeamFlow
@@ -199,21 +205,27 @@ export default function TeamMembersPage() {
                   onRemoveMember={(m) => setRemoveMember({ id: m.id, name: m.full_name })}
                 />
               ))}
-              {loose.length > 0 && (
-                <div className="rounded-xl border border-dashed border-amber-300 bg-amber-50/40 dark:bg-amber-900/10 p-4">
-                  <p className="mb-2 text-xs font-semibold text-amber-700 dark:text-amber-400">Not reporting to anyone yet ({loose.length})</p>
-                  <div className="flex flex-wrap gap-2">
-                    {loose.map(p => (
-                      <div key={p.id} className="rounded-lg border border-border bg-card px-3 py-1.5 flex items-center gap-2">
-                        <UserAvatar name={p.full_name} avatarUrl={p.avatar_url} size="sm" />
-                        <p className="text-sm font-medium text-ink-primary">{p.full_name}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
             </section>
           ))}
+          {notInTeam.length > 0 && (
+            <div className="rounded-xl border border-dashed border-border bg-muted/20 p-5">
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="text-sm font-semibold text-ink-primary">Not in a team yet</h3>
+                <span className="text-xs text-ink-muted">{notInTeam.length}</span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {notInTeam.map(p => (
+                  <div key={p.id} className="rounded-lg border border-border bg-card px-3 py-1.5 flex items-center gap-2">
+                    <UserAvatar name={p.full_name} avatarUrl={p.avatar_url} size="sm" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-ink-primary truncate">{p.full_name}</p>
+                      <p className="text-[11px] text-ink-muted capitalize">{p.role.replace("_", " ")}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       ) : isManager ? (
         // Manager view: only their own team
@@ -314,7 +326,7 @@ export default function TeamMembersPage() {
                       {filteredPickerOptions.map(p => (
                         <li key={p.id}>
                           <button
-                            onClick={() => assignMutation.mutate({ memberId: p.id, managerId: pickerForManagerId })}
+                            onClick={() => assignMutation.mutate({ memberId: p.id, managerId: pickerForManagerId, team: pickerDept })}
                             disabled={assignMutation.isPending}
                             className="w-full flex items-center gap-3 rounded-lg px-3 py-2 hover:bg-muted text-left transition disabled:opacity-50"
                           >
@@ -354,7 +366,7 @@ export default function TeamMembersPage() {
                   <Button
                     variant="destructive"
                     className="flex-1"
-                    onClick={() => assignMutation.mutate({ memberId: removeMember.id, managerId: null })}
+                    onClick={() => assignMutation.mutate({ memberId: removeMember.id, managerId: null, team: null })}
                     disabled={assignMutation.isPending}
                   >
                     Remove
